@@ -1,13 +1,36 @@
-"""MinionMesh pipeline: Coordinator -> Researcher -> Critic -> Coordinator.
+"""MinionMesh — a three-agent research desk built on the OpenMinion SDK.
 
-The three agents are OpenMinion ``Agent`` objects configured from the
-project-local ``openminion/agents.json`` (Ollama provider, local model).
-Researcher and Critic are created with the SDK's ``subagent()`` helper as
-delegated children of the Coordinator, so the run exercises OpenMinion's
-delegation/lineage machinery, not just three independent prompts.
+Pipeline (each stage is a separate OpenMinion ``Agent`` built from a named
+profile in ``openminion/.openminion/agents.json``):
 
-Usage:
-    python -m minionmesh.desk "Your research question"
+1. **Researcher** (profile ``researcher``) — reads a small bundled corpus
+   through two custom tools (``list_sources`` / ``read_source``) and extracts
+   cited claims.
+2. **Critic** (profile ``critic``) — re-reads the corpus, checks every claim,
+   and grades five "popular claims" from an unverified clippings file.
+3. **Coordinator** (profile ``coordinator``) — merges claims + verdicts into
+   a short Markdown brief, written to ``output/brief.md``. A follow-up
+   question on the same Coordinator session then tests session memory.
+
+Design note (learned the hard way, see README "What We Learned"): the agents
+are constructed as plain ``Agent`` objects with imperative, tool-first user
+prompts. In our testing on a small local model, agents created through the
+``subagent()`` delegation helper answered from parametric memory and never
+emitted a tool call, while a plain agent with an explicit "use your tools
+now" prompt did call the tools (verified in
+``examples/grounded_tool_test.py``). The ``subagent()`` variant was run and
+recorded separately (``examples/run1_fallback_transcript.txt`` and
+``examples/run2_native_subagent_partial.txt``). Note that at 1.5B size the
+full pipeline below is slow — tens of minutes per stage on CPU — and the
+recorded evidence in ``examples/run_transcript.txt`` documents exactly
+which runs completed and which did not.
+
+Run it with::
+
+    python -m minionmesh.desk "How did the modern bicycle emerge?"
+
+Requires a running model provider configured in
+``openminion/.openminion/agents.json`` (we use a local Ollama server).
 """
 
 from __future__ import annotations
@@ -16,12 +39,13 @@ import sys
 import time
 from pathlib import Path
 
-from openminion import Agent, subagent
+from openminion import Agent
 
 from .tools import list_sources, read_source
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "openminion" / ".openminion" / "agents.json"
+OUTPUT_DIR = PROJECT_ROOT / "output"
 
 DEFAULT_QUESTION = (
     "How did the modern bicycle emerge, why is it stable and efficient, "
@@ -29,46 +53,80 @@ DEFAULT_QUESTION = (
 )
 
 RESEARCHER_INSTRUCTIONS = (
-    "You are the Researcher in a small research desk. You MUST use your tools "
-    "to read the corpus before answering: first call list_sources, then call "
-    "read_source for 01_origins.md, 02_physics.md and 03_city_use.md. "
-    "Then answer with: (1) a numbered list of factual claims, one claim per "
-    "line, each ending with the source file name in brackets, e.g. "
-    "'1. Karl Drais demonstrated a pedal-less two-wheeler in 1817 "
-    "[01_origins.md]'; give 8-10 claims. (2) a short paragraph headed "
-    "'SUMMARY:' summarising the answer to the question. Do not invent facts "
-    "that are not in the sources."
+    "You are the Researcher in a small research desk. You answer ONLY from "
+    "documents you read with your tools in this conversation. Never use your "
+    "own knowledge. Keep your final answer short."
+)
+
+RESEARCHER_PROMPT = (
+    "Use your tools now, in this order: first call list_sources; then call "
+    "read_source for 01_origins.md; then call read_source for 02_physics.md; "
+    "then call read_source for 03_city_use.md. After the tool results, reply "
+    "with exactly 6 numbered claims copied from facts in those documents, "
+    "one claim per line, each ending with the source file in brackets like "
+    "[01_origins.md]. Then add a 2-sentence paragraph headed 'SUMMARY:'. "
+    "Research question: {question}"
 )
 
 CRITIC_INSTRUCTIONS = (
     "You are the Critic in a small research desk. You check claims against "
-    "the corpus. Use read_source to re-read any source you need, including "
-    "04_common_claims.md. For each claim you are given, output one line: "
-    "'CLAIM <n>: SUPPORTED' or 'CLAIM <n>: UNSUPPORTED' or "
-    "'CLAIM <n>: CONTRADICTED' followed by a one-sentence reason naming the "
-    "source file you relied on. Also check the five popular claims A-E in "
-    "04_common_claims.md against sources 01-03 and output 'POPULAR A:' ... "
-    "'POPULAR E:' lines in the same format. Be strict: a claim is only "
-    "SUPPORTED if a source in 01-03 actually states it."
+    "fixed historical reference documents. This task is only about the "
+    "past; it does not depend on current events, live data, or today's "
+    "date. Keep every verdict line short."
+)
+
+CRITIC_PROMPT = (
+    "Use your tools now: call read_source for 04_common_claims.md, and "
+    "re-read any of 01_origins.md, 02_physics.md, 03_city_use.md you need. "
+    "Then judge the claims below. For each, output one short line: "
+    "'CLAIM <n>: SUPPORTED|UNSUPPORTED|CONTRADICTED - <reason naming the "
+    "source file>'. A claim is SUPPORTED only if a source in 01-03 states "
+    "it. Also judge the five popular claims A-E from 04_common_claims.md "
+    "and output 'POPULAR A:' to 'POPULAR E:' lines in the same format.\n\n"
+    "Claims to check:\n{claims}"
 )
 
 COORDINATOR_INSTRUCTIONS = (
     "You are the Coordinator of a small research desk. You merge a "
-    "Researcher's findings and a Critic's verdicts into a final brief. "
-    "Only keep claims the Critic marked SUPPORTED. Mention every popular "
-    "claim the Critic marked UNSUPPORTED or CONTRADICTED in a 'Treat with "
-    "caution' section. Write clean Markdown with a title, a short intro, "
-    "bullet points for the findings, and the caution section."
+    "Researcher's claims and a Critic's verdicts into a short Markdown "
+    "brief. Keep only SUPPORTED claims as findings. Put every popular "
+    "claim marked UNSUPPORTED or CONTRADICTED in a 'Treat with caution' "
+    "section. Keep the brief under 250 words."
 )
 
 
-def _log(section: str, text: str) -> None:
-    print(f"\n===== {section} =====\n{text}", flush=True)
+def _banner(title: str) -> None:
+    print(f"\n===== {title} =====", flush=True)
 
 
-def run_desk(question: str) -> str:
+def run_desk(question: str = DEFAULT_QUESTION) -> Path:
     started = time.time()
-    _log("QUESTION", question)
+    _banner("QUESTION")
+    print(question)
+
+    researcher = Agent(
+        instructions=RESEARCHER_INSTRUCTIONS,
+        config_path=str(CONFIG_PATH),
+        agent_id="researcher",
+        tools=[list_sources, read_source],
+        name="researcher",
+    )
+    t0 = time.time()
+    research = researcher.run(RESEARCHER_PROMPT.format(question=question))
+    _banner(f"RESEARCHER (session={research.session_id}, {time.time() - t0:.0f}s)")
+    print(research.text)
+
+    critic = Agent(
+        instructions=CRITIC_INSTRUCTIONS,
+        config_path=str(CONFIG_PATH),
+        agent_id="critic",
+        tools=[read_source],
+        name="critic",
+    )
+    t0 = time.time()
+    verdicts = critic.run(CRITIC_PROMPT.format(claims=research.text))
+    _banner(f"CRITIC (session={verdicts.session_id}, {time.time() - t0:.0f}s)")
+    print(verdicts.text)
 
     coordinator = Agent(
         instructions=COORDINATOR_INSTRUCTIONS,
@@ -77,71 +135,41 @@ def run_desk(question: str) -> str:
         name="coordinator",
         session_id="minionmesh-coordinator",
     )
-
-    researcher = subagent(
-        coordinator,
-        instructions=RESEARCHER_INSTRUCTIONS,
-        tools=[list_sources, read_source],
-        name="researcher",
-        timeout_seconds=1800,
-    )
     t0 = time.time()
-    research = researcher.run(
-        f"Research question: {question}\n"
-        "Read the corpus with your tools, then produce the claims list and SUMMARY."
-    )
-    _log(f"RESEARCHER (session={research.session_id}, {time.time()-t0:.0f}s)",
-         research.text)
-
-    critic = subagent(
-        coordinator,
-        instructions=CRITIC_INSTRUCTIONS,
-        tools=[list_sources, read_source],
-        name="critic",
-        timeout_seconds=1800,
-    )
-    t0 = time.time()
-    verdicts = critic.run(
-        "Check these claims from the Researcher:\n\n"
+    brief = coordinator.run(
+        "Research question:\n"
+        f"{question}\n\n"
+        "Researcher output:\n"
         f"{research.text}\n\n"
-        "Also check popular claims A-E from 04_common_claims.md."
+        "Critic verdicts:\n"
+        f"{verdicts.text}\n\n"
+        "Write the final brief now."
     )
-    _log(f"CRITIC (session={verdicts.session_id}, {time.time()-t0:.0f}s)",
-         verdicts.text)
+    _banner(f"COORDINATOR BRIEF (session={brief.session_id}, {time.time() - t0:.0f}s)")
+    print(brief.text)
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    brief_path = OUTPUT_DIR / "brief.md"
+    brief_path.write_text(brief.text + "\n", encoding="utf-8")
+    print(f"\n[brief written to {brief_path}]")
 
     t0 = time.time()
-    brief_result = coordinator.run(
-        "Write the final research brief from these materials.\n\n"
-        f"RESEARCHER OUTPUT:\n{research.text}\n\n"
-        f"CRITIC VERDICTS:\n{verdicts.text}\n\n"
-        f"The brief answers this question: {question}"
+    follow_up = coordinator.run(
+        "From the brief you just wrote: which popular-claim letters (A-E) "
+        "are in the 'Treat with caution' section? Reply with the letters "
+        "only, like 'A, C'."
     )
-    _log(f"COORDINATOR BRIEF (session={brief_result.session_id}, {time.time()-t0:.0f}s)",
-         brief_result.text)
+    _banner(f"COORDINATOR FOLLOW-UP, SAME SESSION ({time.time() - t0:.0f}s)")
+    print(follow_up.text)
 
-    # Session-continuity probe: same Coordinator session, follow-up question
-    # that can only be answered from the conversation above.
-    t0 = time.time()
-    follow = coordinator.run(
-        "From our work above: which popular claims (letters) did the Critic "
-        "mark as UNSUPPORTED or CONTRADICTED? Answer with just the letters "
-        "and one word each."
-    )
-    _log(f"COORDINATOR FOLLOW-UP, SAME SESSION ({time.time()-t0:.0f}s)", follow.text)
-
-    out_dir = PROJECT_ROOT / "output"
-    out_dir.mkdir(exist_ok=True)
-    brief_path = out_dir / "brief.md"
-    brief_path.write_text(brief_result.text, encoding="utf-8")
-    _log("DONE", f"Brief written to {brief_path} in {time.time()-started:.0f}s total.")
-    return brief_result.text
+    _banner(f"DONE in {time.time() - started:.0f}s")
+    return brief_path
 
 
-def main(argv: list[str]) -> int:
-    question = " ".join(argv[1:]).strip() or DEFAULT_QUESTION
+def main() -> None:
+    question = " ".join(sys.argv[1:]).strip() or DEFAULT_QUESTION
     run_desk(question)
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    main()

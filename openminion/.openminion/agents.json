@@ -164,7 +164,7 @@
       "provider_identity": {},
       "temperature": 0.2,
       "timeout_seconds": 900,
-      "tool_call_strategy": "fallback",
+      "tool_call_strategy": "native",
       "max_tokens": 1024
     },
     "openai": {
@@ -196,7 +196,7 @@
     }
   },
   "runtime": {
-    "agent_loop_max_steps": 100,
+    "agent_loop_max_steps": 12,
     "agent_loop_tool_result_max_chars": 4000,
     "brain_turn_timeout_seconds": 1800,
     "chat_turn_timeout_seconds": 1800,
@@ -350,5 +350,6 @@
   },
   "system": {
     "runtime": {}
-  }
+  },
+  "default_agent": "coordinator"
 }
