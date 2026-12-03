@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+output/
+openminion/.openminion/state/
+.DS_Store
